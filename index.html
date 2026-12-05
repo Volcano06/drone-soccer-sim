@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex">
+<title>Drone Soccer Practice</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1220; color: #e8eef7; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { min-height: 100%; display: grid; place-items: center; padding: 1rem; box-sizing: border-box; }
+  form { width: 100%; max-width: 20rem; text-align: center; }
+  h1 { margin: 0 0 0.2rem; font-size: 1.6rem; }
+  .sub { margin: 0 0 1.4rem; opacity: 0.7; }
+  label { display: block; text-align: left; margin: 0.7rem 0; font-size: 0.9rem; }
+  input { display: block; width: 100%; box-sizing: border-box; margin-top: 0.3rem; padding: 0.6rem; border-radius: 6px; border: 1px solid #33415c; background: #121c30; color: inherit; font-size: 1rem; }
+  button { margin-top: 0.8rem; width: 100%; padding: 0.7rem; border: 0; border-radius: 6px; background: #2e7dff; color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .msg { min-height: 1.4em; margin: 0.8rem 0 0; color: #ffb4a8; }
+  .note { font-size: 0.85rem; opacity: 0.7; }
+</style>
+</head>
+<body>
+<main>
+  <form id="f" hidden>
+    <h1>Drone Soccer Practice</h1>
+    <p class="sub">Sign in to fly</p>
+    <label>Pilot name <input id="name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20" required></label>
+    <label>Password <input id="pass" type="password" autocomplete="current-password" maxlength="72" required></label>
+    <button id="go">Sign in</button>
+    <p class="msg" id="msg" role="status"></p>
+    <p class="note">No account? Your coach makes them.</p>
+  </form>
+  <p id="wait" class="note">Loading...</p>
+</main>
+<script>
+// The sim is encrypted (app.bin). Its key is in the class database, readable
+// only by a signed-in pilot, so nothing here works without an account.
+(() => {
+  const URL_ = 'https://jzofkogadftqylahudxz.supabase.co', KEY = 'sb_publishable_ZHklbEH6FpUucmYw8yi5YQ_cQeodCab', DOMAIN = 'pilots.drone-soccer-sim.app', STORE = 'dss.cloud.session';
+  const $ = (id) => document.getElementById(id);
+  const say = (t) => { $('msg').textContent = t; };
+  const api = async (path, init = {}, token) => {
+    let r;
+    try {
+      r = await fetch(URL_ + path, { ...init, headers: { apikey: KEY, 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
+    } catch { throw new Error("Can't reach the class server: check the internet connection."); }
+    const body = await r.json().catch(() => null);
+    if (!r.ok) {
+      const e = new Error(r.status === 400 ? 'Wrong pilot name or password.' : r.status === 429 ? 'Too many tries: wait a minute.' : 'The class server said no (' + r.status + ').');
+      e.status = r.status;
+      throw e;
+    }
+    return body;
+  };
+  // Same session shape the sim reads, so it opens already signed in.
+  const keep = (b, username) => {
+    const s = { accessToken: b.access_token, refreshToken: b.refresh_token, expiresAt: b.expires_at || Math.floor(Date.now() / 1000) + (b.expires_in || 3600), userId: b.user.id, username };
+    localStorage.setItem(STORE, JSON.stringify(s));
+    return s;
+  };
+  const unlock = async (s) => {
+    const rows = await api('/rest/v1/app_key?select=k&limit=1', {}, s.accessToken);
+    if (!rows || !rows[0]) throw new Error('This account cannot open the sim. Ask your coach.');
+    const raw = Uint8Array.from(atob(rows[0].k), (c) => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+    const res = await fetch('app.bin?v=mxa2mh64', { cache: 'no-cache' });
+    if (!res.ok) throw new Error('Could not load the sim (' + res.status + ').');
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const html = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12)));
+    document.open();
+    document.write(html);
+    document.close();
+  };
+  const showForm = (t) => { $('wait').hidden = true; $('f').hidden = false; say(t || ''); $('name').focus(); };
+
+  $('f').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('name').value.trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,20}$/.test(name)) return say('Wrong pilot name or password.');
+    $('go').disabled = true;
+    say('Signing in...');
+    try {
+      const b = await api('/auth/v1/token?grant_type=password', { method: 'POST', body: JSON.stringify({ email: name + '@' + DOMAIN, password: $('pass').value }) });
+      say('Loading the sim...');
+      await unlock(keep(b, name));
+    } catch (err) {
+      say(err.message);
+      $('go').disabled = false;
+    }
+  });
+
+  // Signed in last time: check the account is still live (fresh token), then open.
+  (async () => {
+    let s = null;
+    try { s = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch {}
+    if (!s || !s.refreshToken) return showForm();
+    try {
+      const b = await api('/auth/v1/token?grant_type=refresh_token', { method: 'POST', body: JSON.stringify({ refresh_token: s.refreshToken }) });
+      await unlock(keep(b, s.username));
+    } catch (err) {
+      if (err.status === 400 || err.status === 401) localStorage.removeItem(STORE);
+      showForm(err.status === 400 || err.status === 401 ? '' : err.message);
+    }
+  })();
+})();
+</script>
+</body>
+</html>
